@@ -81,35 +81,16 @@ jobs:
           echo "Current pinned version: ${current}" >>"$GITHUB_STEP_SUMMARY"
           echo "Latest stable release: ${version}" >>"$GITHUB_STEP_SUMMARY"
 
-  validate:
-    name: Validate candidate image
+  prepare:
+    name: Prepare exact version commit
     needs: check
     if: needs.check.outputs.update_needed == 'true'
-    uses: ./.github/workflows/docker-image.yml
-    with:
-      version: ${{ needs.check.outputs.version }}
-      push_image: false
-    permissions:
-      contents: read
-      packages: write
-
-  propose:
-    name: Create and merge version PR
-    needs:
-      - check
-      - validate
-    if: >-
-      always() &&
-      needs.check.outputs.update_needed == 'true' &&
-      needs.validate.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      pull-requests: write
-      statuses: write
-      actions: read
     outputs:
-      target_sha: ${{ steps.publish-target.outputs.target_sha }}
+      candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}
+      already_merged: ${{ steps.candidate.outputs.already_merged }}
     steps:
       - name: Checkout default branch
         uses: actions/checkout@v7
@@ -117,10 +98,9 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Prepare, create, and merge exact version PR
-        id: publish-target
+      - name: Stage exact version candidate
+        id: candidate
         env:
-          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
         shell: bash
         run: |
@@ -138,7 +118,8 @@ jobs:
           PY
 
           if [ "$current" = "$VERSION" ]; then
-            echo "target_sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+            echo "candidate_sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+            echo "already_merged=true" >>"$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -151,21 +132,68 @@ jobs:
           git config user.email "ripples.alive@outlook.com"
           git add README.md "$VERSION_FILE"
           git diff --cached --check
-          git commit -m "chore: bump Caddy to ${VERSION}"
+          # The exact commit is validated below by a reusable workflow. A
+          # pull_request workflow triggered by GITHUB_TOKEN requires approval.
+          git commit -m "chore: bump Caddy to ${VERSION} [skip ci]"
           remote_sha="$(git ls-remote --heads origin "${UPDATE_BRANCH}" | awk '{print $1}')"
           if [ -n "$remote_sha" ]; then
             git push --force-with-lease="refs/heads/${UPDATE_BRANCH}:${remote_sha}" origin "HEAD:refs/heads/${UPDATE_BRANCH}"
           else
             git push origin "HEAD:refs/heads/${UPDATE_BRANCH}"
           fi
-          head_sha="$(git rev-parse HEAD)"
+          echo "candidate_sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
 
+  validate:
+    name: Validate exact candidate image
+    needs:
+      - check
+      - prepare
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      checkout_ref: ${{ needs.prepare.outputs.candidate_sha }}
+      push_image: false
+    permissions:
+      contents: read
+      packages: write
+
+  propose:
+    name: Create and merge version PR
+    needs:
+      - check
+      - prepare
+      - validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    outputs:
+      target_sha: ${{ steps.publish-target.outputs.target_sha }}
+    steps:
+      - name: Merge the validated version commit
+        id: publish-target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate_sha }}
+          ALREADY_MERGED: ${{ needs.prepare.outputs.already_merged }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          head_sha="${CANDIDATE_SHA}"
+          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [ "${ALREADY_MERGED}" = true ]; then
+            echo "target_sha=${head_sha}" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          expected="$(printf '%s\n' README.md "$VERSION_FILE" | sort)"
           title="chore: bump Caddy to ${VERSION}"
           body="${UPDATE_MARKER}
 
           Update the pinned Caddy stable release to ${VERSION}.
 
-          The scheduled updater validated the candidate multi-architecture image before opening this PR."
+          The scheduled updater validated this exact commit as a multi-architecture image before merge."
           open_prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open --limit 100 --json number,title,headRefName,url)"
           branch_pr="$(python3 - "$open_prs" "$UPDATE_BRANCH" <<'PY'
           import json
@@ -205,57 +233,6 @@ jobs:
             -f state=success -f context='Stable release preflight' \
             -f description="Candidate ${VERSION} passed the image validation workflow" \
             -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-
-          validation_run=""
-          for attempt in $(seq 1 60); do
-            validation_run="$(gh api \
-              "repos/${GITHUB_REPOSITORY}/actions/runs?event=pull_request&head_sha=${head_sha}&per_page=20" \
-              --jq '.workflow_runs[0].id' 2>/dev/null || true)"
-            if [ -n "$validation_run" ] && [ "$validation_run" != "null" ]; then
-              break
-            fi
-            sleep 5
-          done
-          if [ -z "$validation_run" ] || [ "$validation_run" = "null" ]; then
-            echo "PR Docker validation workflow did not start; leaving update PR open" >&2
-            exit 1
-          fi
-
-          validation_status=""
-          validation_conclusion=""
-          for attempt in $(seq 1 60); do
-            validation_state="$(gh run view "$validation_run" --repo "$GITHUB_REPOSITORY" --json status,conclusion)"
-            validation_status="$(python3 - "$validation_state" <<'PY'
-          import json
-          import sys
-
-          print(json.loads(sys.argv[1]).get("status") or "")
-          PY
-            )"
-            validation_conclusion="$(python3 - "$validation_state" <<'PY'
-          import json
-          import sys
-
-          print(json.loads(sys.argv[1]).get("conclusion") or "")
-          PY
-            )"
-            if [ "$validation_status" = "completed" ]; then
-              case "$validation_conclusion" in
-                success|skipped)
-                  break
-                  ;;
-                *)
-                  echo "PR Docker validation workflow ended with ${validation_conclusion}; leaving update PR open" >&2
-                  exit 1
-                  ;;
-              esac
-            fi
-            sleep 5
-          done
-          if [ "$validation_status" != "completed" ]; then
-            echo "PR Docker validation workflow did not complete; leaving update PR open" >&2
-            exit 1
-          fi
 
           for attempt in $(seq 1 60); do
             : "$attempt"
